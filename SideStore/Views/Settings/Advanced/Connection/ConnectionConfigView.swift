@@ -320,6 +320,7 @@ struct ConnectionConfigView: View {
         return nil
     }
 
+    @MainActor
     private func commitChanges() async {
         if let errorMsg = validateInputs() {
             self.validationError = errorMsg
@@ -339,9 +340,23 @@ struct ConnectionConfigView: View {
                 UserDefaults.standard.remotePairingPortOverride = 0
             }
             syncMinimuxerBackendFromUserDefaults()
-            try? await fetchUDID(forceLive: true)
+            if config.useLocalVPN {
+                try? await fetchUDID(forceLive: true)
+            }
         }
-        await bindConnectionConfig()
+        if config.useLocalVPN {
+            await bindConnectionConfig()
+        } else {
+            do {
+                try await AppBootManager.shared.ensureMinimuxerStarted()
+                try await prepareRemoteEndpointIfNeeded()
+            } catch {
+                debugLog("[EndpointRecovery] Confirm failed: \(error)")
+                validationError = error.localizedDescription
+                showValidationErrorAlert = true
+                return
+            }
+        }
         showConfirmDialog = true
     }
     

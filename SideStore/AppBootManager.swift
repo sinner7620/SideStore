@@ -30,6 +30,31 @@ public final class AppBootManager {
     private init() {}
     
 
+    @MainActor private var startupTask: Task<Void, Error>?
+
+    // Boot and refresh may arrive concurrently (including an App Intent cold
+    // launch). Both must await the same gateway startup before endpoint recovery.
+    @MainActor
+    public func ensureMinimuxerStarted() async throws {
+        if let startupTask {
+            try await startupTask.value
+            return
+        }
+        let pending = Task {
+            guard let pairingFile = PairingFileManager.shared.fetchPairingFile() else {
+                throw OperationError.pairingNotComplete(reason: "No valid pairing file has been loaded")
+            }
+            try await self.startMinimuxer(pairingFile: pairingFile)
+        }
+        startupTask = pending
+        do {
+            try await pending.value
+        } catch {
+            startupTask = nil
+            throw error
+        }
+    }
+
     public nonisolated func startMinimuxer(pairingFile: String) async throws {
         debugLog("[AppBootManager] startMinimuxer() entered")
         defer { debugLog("[AppBootManager] startMinimuxer() exited") }
@@ -129,7 +154,7 @@ public final class AppBootManager {
         async let minimuxerCheck: Void = {
             debugLog("[AppBootManager] performBootSequence(): Minimuxer check starting")
             defer { debugLog("[AppBootManager] performBootSequence(): Minimuxer check completed") }
-            guard let pf = PairingFileManager.shared.fetchPairingFile() else {
+            guard PairingFileManager.shared.fetchPairingFile() != nil else {
                 #if !targetEnvironment(simulator)
                 self.needsPairingPrompt = true
                 #endif
@@ -137,7 +162,7 @@ public final class AppBootManager {
             }
 
             do {
-                try await self.startMinimuxer(pairingFile: pf)
+                try await self.ensureMinimuxerStarted()
             } catch {
                 debugLog("[AppBootManager] Failed to start minimuxer: \(error)")
             }

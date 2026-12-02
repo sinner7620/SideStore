@@ -204,6 +204,61 @@ public func isMinimuxerReady() async -> Result<Bool, MinimuxerError> {
     return await minimuxer.core.isReady(withNetworkCheck: !isEnabled)
 }
 
+// One in-flight recovery per process. MainActor protects the task and config/cache
+// access; awaiting callers share the same result instead of racing TCP probes.
+@MainActor
+private enum RemoteEndpointPreparation {
+    static var task: Task<Void, Error>?
+
+    static func prepare() async throws {
+        if let task {
+            try await task.value
+            try Task.checkCancellation()
+            return
+        }
+        let pending = Task { @MainActor in
+            for attempt in 1...3 {
+                try Task.checkCancellation()
+                syncMinimuxerBackendFromUserDefaults()
+                debugLog("[EndpointRecovery] attempt=\(attempt)/3 mode=remoteServer protocol=\(minimuxer.gateway.pairingFileType) port=\(remotePairingPortCache)")
+                // Rebinding runs the TCP probe and existing Bonjour port resolver,
+                // then updates the runtime endpoint. Updating a port alone cannot
+                // recover DeviceEndpointNotInitialized.
+                await bindConnectionConfig()
+                let result = await isMinimuxerReady()
+                switch result {
+                case .success(true):
+                    debugLog("[EndpointRecovery] ready attempt=\(attempt) port=\(remotePairingPortCache)")
+                    return
+                case .success(false):
+                    throw OperationError.noDevice(reason: "Remote endpoint readiness check returned false")
+                case .failure(let error):
+                    debugLog("[EndpointRecovery] failed attempt=\(attempt) error=\(error)")
+                    switch error {
+                    case .noDevice, .notReachable:
+                        guard attempt < 3 else { throw error.asOperationError }
+                    default:
+                        throw error.asOperationError
+                    }
+                }
+                try await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+        task = pending
+        defer { task = nil }
+        try await pending.value
+        try Task.checkCancellation()
+    }
+}
+
+/// Rebuild the remote runtime endpoint from persisted configuration, without UI.
+/// Startup must have completed before calling this method.
+@MainActor
+func prepareRemoteEndpointIfNeeded() async throws {
+    guard !ConnectionConfig.shared.useLocalVPN else { return }
+    try await RemoteEndpointPreparation.prepare()
+}
+
 public func ensureMinimuxerReady() async throws {
     if CellularRefreshManager.shared.isEnabled && UserDefaults.standard.enableEMPforWireguard {
         throw OperationError.invalidVPN(
@@ -211,6 +266,11 @@ public func ensureMinimuxerReady() async throws {
         )
     }
     if !CellularRefreshManager.shared.isEnabled {
+        if await MainActor.run(body: { !ConnectionConfig.shared.useLocalVPN }) {
+            try await AppBootManager.shared.ensureMinimuxerStarted()
+            try await prepareRemoteEndpointIfNeeded()
+            return
+        }
         try await withRemotePairingRetry {
             if case .failure(let error) = await isMinimuxerReady() {
                 throw error.asOperationError
@@ -255,10 +315,17 @@ func minimuxerStart(_ pairingFile: String, preferred: PairingProtocol? = nil) as
     await bindConnectionConfig()
     await minimuxer.network.start()
     #else
+    debugLog("[EndpointRecovery] startup pre-bind protocol=\(minimuxer.gateway.pairingFileType)")
     await bindConnectionConfig()
     debugLog("[SideStore] minimuxerStart(pairingFile) invoked")
     try await withRemotePairingRetry {
         try await minimuxer.core.start(pairingFile: pairingFile, mountPath: ddiMountPath, preferred: preferred)
+    }
+    debugLog("[EndpointRecovery] gateway started protocol=\(minimuxer.gateway.pairingFileType)")
+    // The first bind can probe before the pairing protocol/service port is known.
+    // Needs proper testing on reflected routes as well as ordinary remote hosts.
+    if await MainActor.run(body: { !ConnectionConfig.shared.useLocalVPN }) {
+        await bindConnectionConfig()
     }
     #endif
 }
